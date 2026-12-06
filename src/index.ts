@@ -18,6 +18,7 @@ import {
 } from '@logto/connector-kit';
 
 import { defaultMetadata } from './constant.js';
+import { assertSafeApiUrl, getSsrfAgents, stripApiKeyOnCrossOriginRedirect } from './ssrf-guard.js';
 import type { UbillSmsResponse } from './types.js';
 import { ubillSmsConfigGuard } from './types.js';
 
@@ -29,6 +30,11 @@ const sendMessage =
     validateConfig(config, ubillSmsConfigGuard);
 
     const { apiKey, brandId, apiUrl, templates, translations } = config;
+
+    // `apiUrl` comes from connector config: it must be a plain https URL, and the
+    // request below must never reach a special-use (private/loopback/link-local)
+    // address. The connected socket is checked per hop by the guarded agents.
+    assertSafeApiUrl(apiUrl);
 
     // Find template for the message type, falling back to Generic when the requested type is
     // not configured.
@@ -74,10 +80,14 @@ const sendMessage =
 
     try {
       const response = await got.post<UbillSmsResponse>(apiUrl, {
+        agent: getSsrfAgents(),
         headers: {
           'Content-Type': 'application/json',
           Accept: 'application/json',
           key: apiKey,
+        },
+        hooks: {
+          beforeRedirect: [stripApiKeyOnCrossOriginRedirect],
         },
         json: body,
         responseType: 'json',
@@ -89,25 +99,20 @@ const sendMessage =
       if (result.statusID === 0) {
         return response;
       }
+      // Do not echo `result.message` (upstream response body content) into the
+      // thrown error; the numeric status is enough to triage.
       throw new ConnectorError(
         ConnectorErrorCodes.General,
-        `Ubill API error: ${result.message} (statusID: ${result.statusID})`
+        `Ubill API error (statusID: ${result.statusID})`
       );
     } catch (error: unknown) {
       if (error instanceof HTTPError) {
-        const {
-          response: { body: rawBody },
-        } = error;
-
-        assert(
-          typeof rawBody === 'string',
-          new ConnectorError(
-            ConnectorErrorCodes.InvalidResponse,
-            `Invalid response raw body type: ${typeof rawBody}`
-          )
+        // Do not echo the upstream response body into the thrown error: it can
+        // carry provider internals. The status code is enough to triage.
+        throw new ConnectorError(
+          ConnectorErrorCodes.General,
+          `Ubill API request failed with status ${error.response.statusCode}`
         );
-
-        throw new ConnectorError(ConnectorErrorCodes.General, rawBody);
       }
 
       // Re-throw ConnectorError instances

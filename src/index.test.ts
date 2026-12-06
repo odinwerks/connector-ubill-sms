@@ -1,6 +1,6 @@
 import nock from 'nock';
 
-import { TemplateType } from '@logto/connector-kit';
+import { ConnectorError, TemplateType } from '@logto/connector-kit';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import createConnector from './index.js';
@@ -13,6 +13,8 @@ const mockedConfig = {
 };
 
 const getConfig = vi.fn().mockResolvedValue(mockedConfig);
+
+const testTemplates = [{ usageType: 'Generic', content: 'Your verification code is {{code}}.' }];
 
 describe('Ubill SMS connector', () => {
   afterEach(() => {
@@ -158,5 +160,70 @@ describe('Ubill SMS connector', () => {
     );
 
     expect(mockedPost.isDone()).toBe(true);
+  });
+
+  it.each(['http://api.ubill.dev/v1/sms/send', 'https://user:secret@api.ubill.dev/v1/sms/send'])(
+    'rejects unsafe apiUrl %s before sending',
+    async (apiUrl) => {
+      const connector = await createConnector({ getConfig });
+
+      await expect(
+        connector.sendMessage(
+          {
+            to: '+995591234567',
+            type: TemplateType.Generic,
+            payload: { code: '123456' },
+          },
+          { ...mockedConfig, apiUrl, templates: testTemplates }
+        )
+      ).rejects.toThrow(ConnectorError);
+    }
+  );
+
+  it.each([
+    'https://127.0.0.1:9/v1/sms/send',
+    'https://evil.example.com/v1/sms/send',
+    'https://api.ubill.dev.evil.example/v1/sms/send',
+  ])('rejects an apiUrl outside the Ubill API host %s before sending', async (apiUrl_) => {
+    const connector = await createConnector({ getConfig });
+
+    await expect(
+      connector.sendMessage(
+        {
+          to: '+995591234567',
+          type: TemplateType.Generic,
+          payload: { code: '123456' },
+        },
+        {
+          ...mockedConfig,
+          apiUrl: apiUrl_,
+          templates: testTemplates,
+        }
+      )
+    ).rejects.toThrow(ConnectorError);
+  });
+
+  it('does not echo the upstream response body on API errors', async () => {
+    const url = new URL(apiUrl);
+    nock(url.origin).post(url.pathname).reply(500, 'provider internal detail');
+
+    const connector = await createConnector({ getConfig });
+    const error = await connector
+      .sendMessage(
+        {
+          to: '+995591234567',
+          type: TemplateType.Generic,
+          payload: { code: '123456' },
+        },
+        { ...mockedConfig, templates: testTemplates }
+      )
+      .catch((error_: unknown) => error_);
+
+    if (!(error instanceof ConnectorError)) {
+      throw new TypeError('Expected a ConnectorError');
+    }
+
+    expect(error.message).toContain('status 500');
+    expect(error.message).not.toContain('provider internal detail');
   });
 });
